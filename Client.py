@@ -2,6 +2,7 @@ from tkinter import *
 import tkinter.messagebox as tkMessageBox
 from PIL import Image, ImageTk
 import socket, threading, sys, traceback, os
+import queue
 
 from RtpPacket import RtpPacket
 
@@ -35,6 +36,13 @@ class Client:
         self.connectToServer()
         self.frameNbr = 0
         
+        # Buffer
+        self.packet_buffer = []       
+        self.frame_buffer = queue.Queue() 
+        self.BUFFER_SIZE = 5         
+        self.is_buffering = False     
+        self.buffer_wait_count = 0    
+        
     def createWidgets(self):
         """Build GUI."""
         # Create Setup button
@@ -65,7 +73,7 @@ class Client:
         self.label = Label(self.master, height=19)
         self.label.grid(row=0, column=0, columnspan=4, sticky=W+E+N+S, padx=5, pady=5) 
         
-        # [MODIFIED] Label hiển thị Thời gian và Seq Num
+        # Timer Label
         self.timerLabel = Label(self.master, text="00:00", font=("Helvetica", 12))
         self.timerLabel.grid(row=1, column=0, columnspan=4, sticky=W+E+N+S, padx=5, pady=5)
 
@@ -102,19 +110,12 @@ class Client:
     
     def exitClient(self):
         """Teardown button handler."""
-        # Gửi yêu cầu Teardown để báo server dừng
         self.sendRtspRequest(self.TEARDOWN)        
-        
-        # Hủy giao diện
-        self.master.destroy() 
-        
-        # Xóa file cache
+        self.master.destroy() # Close the gui window
         try:
             os.remove(CACHE_FILE_NAME + str(self.sessionId) + CACHE_FILE_EXT) 
         except OSError:
             pass
-
-        # [FIX QUAN TRỌNG] Ép buộc thoát toàn bộ chương trình và trả lại terminal
         os._exit(0) 
 
     def pauseMovie(self):
@@ -125,10 +126,19 @@ class Client:
     def playMovie(self):
         """Play button handler."""
         if self.state == self.READY:
+            # Create a new thread to listen for RTP packets
+            self.frame_buffer = queue.Queue()
+            self.packet_buffer = []
+            self.is_buffering = True 
+            self.buffer_wait_count = 0
+            
             threading.Thread(target=self.listenRtp).start()
             self.playEvent = threading.Event()
             self.playEvent.clear()
             self.sendRtspRequest(self.PLAY)
+            
+            # Start consumption loop
+            self.master.after(50, self.consumeFrame)
     
     def listenRtp(self):        
         """Listen for RTP packets."""
@@ -139,22 +149,57 @@ class Client:
                     rtpPacket = RtpPacket()
                     rtpPacket.decode(data)
                     
-                    currFrameNbr = rtpPacket.seqNum()
+                    currSeqNum = rtpPacket.seqNum()
                     
-                    # [MODIFIED] In ra terminal liên tục
-                    print("Current Seq Num: " + str(currFrameNbr))
-                                        
-                    if currFrameNbr > self.frameNbr: 
-                        self.frameNbr = currFrameNbr
-                        self.updateMovie(self.writeFrame(rtpPacket.getPayload()))
+                    # Print Current Seq Num
+                    print("Current Seq Num: " + str(currSeqNum))
+                    
+                    # Reassembly Logic
+                    marker = (rtpPacket.header[1] >> 7) & 1
+                    self.packet_buffer.append(rtpPacket.getPayload())
+                    
+                    if marker == 1:
+                        full_frame_data = b"".join(self.packet_buffer)
+                        self.packet_buffer = []
+                        self.frame_buffer.put(full_frame_data)
+                        
             except:
+                # Stop listening upon requesting PAUSE or TEARDOWN
                 if self.playEvent.isSet(): 
                     break
+
+                # Upon receiving ACK for TEARDOWN request,
+				# close the RTP socket
                 if self.teardownAcked == 1:
                     self.rtpSocket.shutdown(socket.SHUT_RDWR)
                     self.rtpSocket.close()
                     break
-                    
+    
+    def consumeFrame(self):
+        """[ADVANCED] Consume frames from buffer."""
+        if self.playEvent.isSet() or self.state != self.PLAYING:
+            return 
+
+        # Check Logic Buffering
+        if self.is_buffering:
+            current_size = self.frame_buffer.qsize()
+               
+            # Conditions to exit buffering
+            if current_size >= self.BUFFER_SIZE or (self.buffer_wait_count > 40 and current_size > 0):
+                self.is_buffering = False
+            else:
+                self.buffer_wait_count += 1
+                self.master.after(50, self.consumeFrame)
+                return
+
+        if not self.frame_buffer.empty():
+            data = self.frame_buffer.get()
+            self.frameNbr += 1
+            self.updateMovie(self.writeFrame(data))
+            self.master.after(50, self.consumeFrame)
+        else:
+            self.master.after(10, self.consumeFrame)
+
     def writeFrame(self, data):
         """Write the received frame to a temp image file. Return the image file."""
         cachename = CACHE_FILE_NAME + str(self.sessionId) + CACHE_FILE_EXT
@@ -166,15 +211,17 @@ class Client:
     
     def updateMovie(self, imageFile):
         """Update the image file as video frame in the GUI."""
-        photo = ImageTk.PhotoImage(Image.open(imageFile))
-        self.label.configure(image = photo, height=288) 
-        self.label.image = photo
-        
-        # [MODIFIED] Cập nhật thời gian và Seq Num trên giao diện
-        total_seconds = self.frameNbr * 0.05
-        mins, secs = divmod(total_seconds, 60)
-        time_str = "{:02d}:{:02d} | Seq: {}".format(int(mins), int(secs), self.frameNbr)
-        self.timerLabel.configure(text=time_str)
+        try:
+            photo = ImageTk.PhotoImage(Image.open(imageFile))
+            self.label.configure(image = photo, height=288) 
+            self.label.image = photo
+            
+            total_seconds = self.frameNbr * 0.05
+            mins, secs = divmod(total_seconds, 60)
+            time_str = "{:02d}:{:02d} | Frame: {}".format(int(mins), int(secs), self.frameNbr)
+            self.timerLabel.configure(text=time_str)
+        except IOError:
+            pass
         
     def connectToServer(self):
         """Connect to the Server. Start a new RTSP/TCP session."""
@@ -185,8 +232,9 @@ class Client:
             tkMessageBox.showwarning('Connection Failed', 'Connection to \'%s\' failed.' %self.serverAddr)
     
     def sendRtspRequest(self, requestCode):
-        """Send RTSP request to the server."""    
+        """Send RTSP request to the server."""
         
+        # Setup request
         if requestCode == self.SETUP and self.state == self.INIT:
             threading.Thread(target=self.recvRtspReply).start()
             self.rtspSeq += 1
@@ -195,6 +243,7 @@ class Client:
             request += "Transport: RTP/UDP; client_port= " + str(self.rtpPort)
             self.requestSent = self.SETUP
         
+        # Play request
         elif requestCode == self.PLAY and self.state == self.READY:
             self.rtspSeq += 1
             request = "PLAY " + str(self.fileName) + " RTSP/1.0\n"
@@ -202,13 +251,15 @@ class Client:
             request += "Session: " + str(self.sessionId)
             self.requestSent = self.PLAY
         
+        # Pause request
         elif requestCode == self.PAUSE and self.state == self.PLAYING:
             self.rtspSeq += 1
             request = "PAUSE " + str(self.fileName) + " RTSP/1.0\n"
             request += "CSeq: " + str(self.rtspSeq) + "\n"
             request += "Session: " + str(self.sessionId)
             self.requestSent = self.PAUSE
-            
+
+        # Teardown request 
         elif requestCode == self.TEARDOWN and not self.state == self.INIT:
             self.rtspSeq += 1
             request = "TEARDOWN " + str(self.fileName) + " RTSP/1.0\n"
@@ -218,6 +269,7 @@ class Client:
         else:
             return
         
+        # Send the RTSP request using rtspSocket.
         self.rtspSocket.send(request.encode("utf-8"))
         print('\nData sent:\n' + request)
     
@@ -229,6 +281,7 @@ class Client:
                 if reply: 
                     self.parseRtspReply(reply.decode("utf-8"))
                 
+                # Close the RTSP socket upon requesting Teardown
                 if self.requestSent == self.TEARDOWN:
                     self.rtspSocket.shutdown(socket.SHUT_RDWR)
                     self.rtspSocket.close()
@@ -241,11 +294,13 @@ class Client:
         lines = data.split('\n')
         seqNum = int(lines[1].split(' ')[1])
         
+        # Process only if the server reply's sequence number is the same as the request's
         if seqNum == self.rtspSeq:
             session = int(lines[2].split(' ')[1])
             if self.sessionId == 0:
                 self.sessionId = session
             
+            # Process only if the session ID is the same
             if self.sessionId == session:
                 if int(lines[0].split(' ')[1]) == 200: 
                     if self.requestSent == self.SETUP:
